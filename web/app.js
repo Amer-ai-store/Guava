@@ -29,7 +29,9 @@ async function apiRequest(path,options={},timeout=15000){
   }
   const response=await fetch(target,controller?{...request,signal:controller.signal}:request);
   if(portalClient&&response.status===401)portalSession='';
-  const payload=await response.json();
+  let payload;
+  try{payload=await response.json();}
+  catch(error){if(response.ok)throw error;payload={};}
   if(portalClient&&generation!==portalGeneration)throw Error('portal_session_closed');
   return {status:response.status,ok:response.ok,json:async()=>payload};
  }finally{if(deadline!==null)clearTimeout(deadline);}
@@ -47,14 +49,15 @@ let selected=dedicatedControl||document.body?.dataset.defaultSection==='control'
 function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n;}
 for(const [key,label] of Object.entries(labels)){if(dedicatedControl&&key!=='control')continue;const b=el('button',label);b.onclick=()=>{selected=key;render();};b.dataset.section=key;$('nav').append(b);}
 function table(rows){if(!rows?.length)return el('div','لا توجد نتائج مثبتة لهذا العرض.');const wrap=document.createElement('div'),t=document.createElement('table'),head=document.createElement('thead'),body=document.createElement('tbody'),keys=[...new Set(rows.flatMap(Object.keys))],tr=document.createElement('tr');keys.forEach(k=>tr.append(el('th',k)));head.append(tr);rows.forEach(row=>{const r=document.createElement('tr');keys.forEach(k=>r.append(el('td',typeof row[k]==='object'?JSON.stringify(row[k]):String(row[k]??'—'))));body.append(r);});t.append(head,body);wrap.className='table-scroll';wrap.append(t);return wrap;}
-function render(){if(!snapshot)return;
+const healthReasons={agent_never_seen:'لم يتصل الوكيل بعد',agent_offline:'انقطع اتصال الوكيل',sql_pending:'بانتظار فحص قاعدة البيانات',sql_unverified:'لم يثبت الفحص قراءة قاعدة البيانات',sql_stale:'انتهت صلاحية نتيجة القراءة'};
+function render(checkControl=true){if(!snapshot)return;
  $('title').textContent=labels[selected];document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',String(b.dataset.section===selected)));
  const s=snapshot,d=s.data,ok=s.state==='connected'&&!s.stale;
  $('status').textContent=ok?'متصل • استعلام ناجح':'غير متصل / بيانات غير حديثة';$('status').dataset.ok=String(ok);
- $('alert').hidden=ok;$('alert').textContent=(errors[s.error]||s.error||'بانتظار التحقق')+' — لا توجد بيانات حية مؤكدة. أي بيانات سابقة أدناه قديمة.';
+ $('alert').hidden=ok;$('alert').textContent=(healthReasons[s.reason]||errors[s.error]||s.error||'بانتظار التحقق')+' — لا توجد بيانات حية مؤكدة. أي بيانات سابقة أدناه قديمة.';
  $('updated').textContent='آخر قراءة ناجحة: '+(s.last_success?new Date(s.last_success*1000).toLocaleString('ar'):'لم تحدث');
  $('cards').replaceChildren();for(const [label,value] of [['حالة القراءة',ok?'ناجحة':'غير مثبتة'],['الجداول والعروض المرئية',d&&d.schema_state!=='not_discovered'?new Set(d.catalog.map(c=>c.schema_name+'.'+c.object_name)).size:'—'],['العلاقات المعلنة',d&&d.schema_state!=='not_discovered'?d.relations.length:'—'],['إخفاقات متتالية',s.failures]]){const c=el('div','');c.className='card';c.append(el('span',label),el('strong',String(value)));$('cards').append(c);}
- $('control-panel').hidden=selected!=='control';$('data-panel').hidden=selected==='control';if(selected==='control'){$('cards').hidden=!controlState;$('alert').hidden=true;$('status').textContent='قناة الإدارة • جارٍ التحقق';refreshControl();return renderEvents();}$('cards').hidden=false;
+ $('control-panel').hidden=selected!=='control';$('data-panel').hidden=selected==='control';if(selected==='control'){$('cards').hidden=!controlState;$('alert').hidden=true;$('status').textContent='قناة الإدارة • جارٍ التحقق';if(checkControl)refreshControl();return renderEvents();}$('cards').hidden=false;
  $('panel-title').textContent=labels[selected];$('scope').textContent='';$('content').replaceChildren();
  if(!d){$('content').append(el('div','لم يتم جلب بيانات من TrustSoft. لا تُعرض بيانات تجريبية.'));return renderEvents();}
  if(selected==='overview'){$('content').append(table(Object.entries(d.sections).map(([k,v])=>({القسم:labels[k]||k,الحالة:v.state,صفوف_العينة:v.rows.length}))));}
@@ -64,12 +67,15 @@ function render(){if(!snapshot)return;
  renderEvents();
 }
 function renderEvents(){$('events').replaceChildren(table((snapshot.events||[]).slice().reverse().map(e=>({الحدث:e.type,الوقت:new Date(e.utc_epoch*1000).toISOString()}))));}
+// Only status reads are retried. After three retries resume normal monitoring.
+const retryDelays=[3000,6000,12000];
+let retryCount=0;
 async function refresh(){
- if(localFile||busy)return false;busy=true;clearTimeout(timer);$('refresh').disabled=true;
+ if(localFile||busy)return false;busy=true;let retry=false,poll=true;clearTimeout(timer);$('refresh').disabled=true;
  try{
   const r=await apiRequest(dedicatedControl?'/api/control/state':'/api/snapshot');
-  if(r.status===401||(dedicatedControl&&r.status===403)){$('login').hidden=false;$('workspace').hidden=true;return false;}
-  if(!r.ok)throw Error();
+  if(r.status===401||r.status===403){poll=false;retryCount=0;controlAvailable=false;controlButtons(false);$('login').hidden=false;$('workspace').hidden=true;return false;}
+  if(!r.ok)throw Object.assign(Error(),{status:r.status});
   const data=await r.json();$('login').hidden=true;$('workspace').hidden=false;
   if(dedicatedControl){
    $('control-panel').hidden=false;$('data-panel').hidden=true;$('title').textContent=labels.control;
@@ -77,13 +83,22 @@ async function refresh(){
    renderControlState(data);
    $('events').replaceChildren(table([{القناة:data.online?'متصلة':'غير متصلة',آخر_اتصال:data.last_seen?new Date(data.last_seen*1000).toISOString():'لم يحدث'}]));
   }else{snapshot=data;render();}
+  retryCount=0;
   return true;
- }catch{
+ }catch(error){
+  retry=!error.status||[500,502,503,504].includes(error.status);
   controlAvailable=false;controlButtons(false);
-  if(snapshot){snapshot={...snapshot,state:'disconnected',stale:true,error:'dashboard_unreachable'};render();}
+  if(snapshot){snapshot={...snapshot,state:'disconnected',stale:true,reason:null,error:'dashboard_unreachable'};render(false);}
   $('status').textContent='انقطع الاتصال بخدمة اللوحة';$('status').dataset.ok='false';$('alert').hidden=false;
-  $('alert').textContent='تعذر تحديث الحالة. البيانات المعروضة قديمة. ستعاد المحاولة تلقائيًا.';return false;
- }finally{busy=false;$('refresh').disabled=false;if($('auto').checked)timer=setTimeout(refresh,30000);}
+  $('alert').textContent='تعذر تحديث الحالة. البيانات المعروضة قديمة.'+(error.status?' HTTP '+error.status:'')+
+    ($('auto').checked?' ستعاد المحاولة تلقائيًا.':'');return false;
+ }finally{
+  busy=false;$('refresh').disabled=false;
+  if(poll&&$('auto').checked){
+   const delay=retry&&retryCount<retryDelays.length?retryDelays[retryCount++]:30000;
+   timer=setTimeout(refresh,delay);
+  }
+ }
 }
 
 $('login').onsubmit=async e=>{
@@ -120,6 +135,17 @@ function renderControlState(state){
   controlButtons(controlState.agent_configured);
   if(selected==='control'){
    $('cards').hidden=false;$('cards').replaceChildren();
+   const health=controlState.health;
+   if(health){
+    const stamp=value=>value?new Date(value*1000).toLocaleString('ar'):'غير مسجل';
+    const verified=health.state==='connected'&&!health.stale;
+    const facts=[['Jawafa_DB',verified?'قراءة مثبتة':healthReasons[health.reason]||'غير مثبتة'],
+      ['آخر فحص',stamp(health.last_check)],['آخر قراءة ناجحة',stamp(health.last_success)],
+      ['التقارير',health.reports==='unmapped'?'لم يكتمل الربط':'غير مثبتة']];
+    for(const [label,value] of facts){
+     const card=el('div','');card.className='card';card.append(el('span',label),el('strong',value));$('cards').append(card);
+    }
+   }
    for(const [label,value] of [['قناة الخادم',controlState.online?'متصلة':'غير متصلة'],['طلبات تنتظر',controlState.jobs.filter(j=>j.status==='queued').length],['فحوص جارية',controlState.jobs.filter(j=>j.status==='running').length],[controlState.backups.source==='agent_inventory'?'نسخ مرصودة من الوكيل':'نسخ على مضيف اللوحة',controlState.backups.files.length]]){
     const card=el('div','');card.className='card';card.append(el('span',label),el('strong',String(value)));$('cards').append(card);
    }
@@ -157,14 +183,25 @@ async function refreshControl(){
  }catch{controlButtons(false);if(selected==='control'){$('status').textContent='قناة الإدارة غير متاحة';$('status').dataset.ok='false';}$('control-message').textContent='تعذر الوصول لقناة الإدارة. النتائج السابقة قديمة؛ ستعاد المحاولة مع تحديث اللوحة.';}
  finally{controlBusy=false;}
 }
+const actionConflicts={action_cooldown:'انتظر 15 ثانية بين فحصين من النوع نفسه.',queue_full:'قائمة الطلبات ممتلئة. راجع الفحوص الجارية أولاً.',queue_changed:'تغيرت قائمة الطلبات. حدّث الحالة قبل إعادة المحاولة.',action_not_allowed:'هذا الفحص غير متاح.'};
 async function submitAction(action){
- if(localFile)return;
+ if(localFile||!controlAvailable||!controlState?.agent_configured)return;
  controlButtons(false);
  try{
   const r=await apiRequest('/api/control/jobs',{method:'POST',headers:{'Content-Type':'application/json','X-TrustSoft-Action':'1'},body:JSON.stringify({action})});
-  const result=await r.json();if(!r.ok)throw Error(result.error||'request_failed');
-  await refreshControl();$('control-message').textContent='تم إدراج الطلب '+result.id+'؛ انتظار نتيجة الوكيل، وهذا لا يعني نجاح الاتصال بعد.';
- }catch(e){$('control-message').textContent='لم يُقبل الطلب: '+e.message;}
+  const result=await r.json();
+  if(!r.ok){
+   if(r.status===401||r.status===403){
+    controlAvailable=false;$('admin-login').hidden=false;
+    $('control-message').textContent='يلزم التحقق من صلاحية الإدارة. لم يُنفّذ الطلب.';return;
+   }
+   $('control-message').textContent=r.status===409&&Object.prototype.hasOwnProperty.call(actionConflicts,result?.error)?
+    actionConflicts[result.error]:'تعذر تأكيد قبول الطلب. راجع حالة الفحوص. HTTP '+r.status;
+   return;
+  }
+  if(!result?.id)throw Error();
+  if(await refreshControl())$('control-message').textContent=(result.deduplicated?'الطلب موجود بالفعل ':'تم إدراج الطلب ')+result.id+'؛ انتظار نتيجة الوكيل، وهذا لا يعني نجاح الاتصال بعد.';
+ }catch{$('control-message').textContent='تعذر تأكيد قبول الطلب. تحقق من قائمة الفحوص قبل إعادة المحاولة.';}
  finally{controlButtons(controlAvailable&&Boolean(controlState?.agent_configured));}
 }
 $('admin-login').onsubmit=async e=>{

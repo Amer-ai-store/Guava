@@ -104,3 +104,48 @@ test('central portal uses memory session with cookie-free fixed API and clears i
  assert.equal(app.calls[count].options.headers.Authorization,undefined);
  assert.equal(app.get('control-jobs').children.length,0);
 });
+
+test('transient service failures get three faster status reads and no POST retries', async()=>{
+ const app=setup();await settle();
+ const delays=[],methods=[];
+ app.context.setTimeout=(_callback,delay)=>{delays.push(delay);return delays.length;};
+ const initial=app.context.fetch;
+ app.context.fetch=async(_path,options={})=>{
+  methods.push(options.method||'GET');
+  return {status:502,ok:false,json:async()=>{throw Error('gateway HTML');}};
+ };
+ for(let i=0;i<4;i++)await app.get('refresh').onclick();
+ assert.deepEqual(delays,[3000,6000,12000,30000]);
+ assert.deepEqual(methods,['GET','GET','GET','GET']);
+ assert.match(app.get('alert').textContent,/502/);
+ app.context.fetch=initial;await app.get('refresh').onclick();
+ assert.equal(vm.runInContext('retryCount',app.context),0);
+ assert.equal(delays.at(-1),30000);
+});
+test('a rejected read stops polling for sign-in',async()=>{
+ const app=setup();await settle();
+ const delays=[];app.context.setTimeout=(_callback,delay)=>delays.push(delay);
+ app.context.fetch=async()=>({status:401,ok:false,json:async()=>({})});
+ await app.get('refresh').onclick();
+ assert.equal(app.get('workspace').hidden,true);
+ assert.deepEqual(delays,[]);
+});
+test('409 cooldown is localized without duplicate submissions or false success',async()=>{
+ const app=setup(true);await settle();
+ await app.get('login').onsubmit({preventDefault(){}});
+ let posts=0;
+ app.context.fetch=async()=>{posts++;return {status:409,ok:false,json:async()=>({error:'action_cooldown'})};};
+ await app.get('control-actions').children[0].onclick();
+ assert.equal(posts,1);
+ assert.match(app.get('control-message').textContent,/15/);
+});
+test('a fresh agent heartbeat does not imply a verified SQL read or report coverage',async()=>{
+ const app=setup(true);await settle();
+ app.state.online=true;
+ app.state.health={state:'disconnected',stale:true,reason:'sql_unverified',reports:'unmapped'};
+ await app.get('login').onsubmit({preventDefault(){}});
+ const cards=app.get('cards').children.map(c=>c.children[1].textContent);
+ assert.ok(cards.includes('متصلة'));
+ assert.ok(cards.includes('لم يثبت الفحص قراءة قاعدة البيانات'));
+ assert.ok(cards.includes('لم يكتمل الربط'));
+});
