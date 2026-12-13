@@ -1,3 +1,4 @@
+import {permits} from './policy.mjs';
 /* Free serverless control plane. D1 persists state across Worker restarts.
    Only fixed, read-only Windows probes are dispatched. No production SQL is run here. */
 const ACTIONS=['server_probe','sql_probe','export_probe','backup_probe','reconnect'];
@@ -83,7 +84,7 @@ async function centralAuthorized(request,env,admin){
   const data=JSON.parse(new TextDecoder().decode(un64(body)));
   return object(data)&&typeof data.exp==='number'&&data.exp>now()&&data.exp<=now()+CENTRAL_TTL&&
    data.aud===CENTRAL_ORIGIN&&['reader','admin'].includes(data.role)&&(!admin||data.role==='admin')&&
-   typeof data.ver==='string'&&await equal(data.ver,await version(data.role,env));
+   typeof data.ver==='string'&&await equal(data.ver,await version(data.role,env))&&data.role;
  }catch{return false;}
 }
 async function authorized(request,env,admin=false){
@@ -98,7 +99,7 @@ async function authorized(request,env,admin=false){
    const [body,signature,...extra]=value.split('.');if(!body||!signature||extra.length)continue;
    if(!await crypto.subtle.verify('HMAC',await signing(env),un64(signature),encoder.encode(body)))continue;
    const data=JSON.parse(new TextDecoder().decode(un64(body)));
-   if(data.exp>now()&&['reader','admin'].includes(data.role)&&(!admin||data.role==='admin')&&typeof data.ver==='string'&&await equal(data.ver,await version(data.role,env)))return true;
+   if(data.exp>now()&&['reader','admin'].includes(data.role)&&(!admin||data.role==='admin')&&typeof data.ver==='string'&&await equal(data.ver,await version(data.role,env)))return data.role;
   }catch{}
  }
  return false;
@@ -195,6 +196,7 @@ async function complete(db,data){
  const at=now(),sql=output.sql;
  let schema=null,latest=null;
  if(['sql_probe','reconnect'].includes(job.action)){
+  const previous=await meta(db,'latest_sql');
   let schemaInfo=await meta(db,'latest_schema');
   if(object(sql)&&Array.isArray(sql.catalog)&&Array.isArray(sql.relations)&&sql.metadataMode!=='identity_only'&&validSQL(sql)){
    const raw=JSON.stringify({catalog:sql.catalog,relations:sql.relations});
@@ -203,7 +205,11 @@ async function complete(db,data){
     catalog_total:sql.catalogTotal??sql.catalog.length,relation_total:sql.relationTotal??sql.relations.length};
    schema={raw,info:schemaInfo};
   }
-  latest={at,ok:output.execution_ok&&validSQL(sql),identity:object(sql?.identity)?sql.identity:null,schema:schemaInfo};
+  const ok=output.execution_ok&&validSQL(sql);
+  // Retain the timestamp only. Never carry a previous identity into a failed probe.
+  latest={at,ok,identity:ok?sql.identity:null,schema:schemaInfo,
+   last_success:ok?at:(previous?.ok?previous.at:previous?.last_success??null),
+   failures:ok?0:1+(previous?.failures??(previous&&!previous.ok?1:0))};
  }
  const stored=JSON.parse(JSON.stringify(output));
  if(object(stored.sql)){
@@ -249,26 +255,40 @@ function exportProgress(jobs){
  }
  return result;
 }
+function sourceHealth(latest,seen){
+ const at=now();
+ const online=Boolean(seen&&at>=seen.last_seen&&at-seen.last_seen<=90);
+ const fresh=Boolean(online&&latest?.ok&&at>=latest.at&&at-latest.at<=90);
+ const reason=!seen?'agent_never_seen':!online?'agent_offline':!latest?'sql_pending':
+  !latest.ok?'sql_unverified':!fresh?'sql_stale':null;
+ return {state:fresh?'connected':'disconnected',stale:!fresh,
+  last_success:latest?.ok?latest.at:latest?.last_success??null,
+  failures:latest?.failures??(latest&&!latest.ok?1:0),error:fresh?null:'agent_sql_not_verified',
+  reason,last_check:latest?.at??null,agent_online:online,agent_last_seen:seen?.last_seen??null,
+  reports:'unmapped'};
+}
 async function controlState(db){
- const [seen,list,audit,id,backup,backupError]=await Promise.all([
+ const [seen,list,audit,id,backup,backupError,latest]=await Promise.all([
   first(db,'SELECT last_seen FROM agent WHERE id=?',['JAWAFFASVR']),
   rows(db,'SELECT id,action,created,expires,status,completed,output FROM jobs ORDER BY created DESC LIMIT 30'),
-  rows(db,'SELECT at,event,job_id FROM audit ORDER BY id DESC LIMIT 50'),broker(db),meta(db,'latest_backup'),meta(db,'latest_backup_error')
+  rows(db,'SELECT at,event,job_id FROM audit ORDER BY id DESC LIMIT 50'),broker(db),meta(db,'latest_backup'),meta(db,'latest_backup_error'),meta(db,'latest_sql')
  ]);
  for(const job of list){
   if(['queued','running'].includes(job.status)&&job.expires<now())job.status='expired';
   job.output=job.output?JSON.parse(job.output):null;
  }
- return {broker_id:id,agent_id:'JAWAFFASVR',last_seen:seen?.last_seen??null,online:Boolean(seen&&now()-seen.last_seen<=90),
+ const health=sourceHealth(latest,seen);
+ return {broker_id:id,agent_id:'JAWAFFASVR',last_seen:health.agent_last_seen,online:health.agent_online,health,
   agent_configured:true,jobs:list,audit,actions:ACTIONS,export_monitor:exportProgress(list),
   backups:backup?{...backup,files:Array.isArray(backup.files)?backup.files:[],source:'agent_inventory',restorability:'not_verified',
    stale:!seen||now()-seen.last_seen>90||now()-backup.at>600||Boolean(backupError&&backupError.at>backup.at)}
    :{state:'awaiting_agent_inventory',files:[],source:'agent_inventory',restorability:'not_verified',stale:true},
   hosting:{provider:'cloudflare',storage:'persistent_d1',free_tier_compatible:true}};
 }
-async function snapshot(db){
+async function snapshot(db,healthOnly=false){
  const [latest,seen]=await Promise.all([meta(db,'latest_sql'),first(db,'SELECT last_seen FROM agent WHERE id=?',['JAWAFFASVR'])]);
- const fresh=Boolean(latest?.ok&&seen&&now()-seen.last_seen<=90&&now()-latest.at<=90);
+ const health=sourceHealth(latest,seen);
+ if(healthOnly)return health;
  let data=null;
  if(latest?.ok){
   let schema={catalog:[],relations:[]};
@@ -280,8 +300,7 @@ async function snapshot(db){
    sections:Object.fromEntries(SECTIONS.map(k=>[k,{state:'unmapped',rows:[]}])),
    investigation:{findings:[],coverage:'not_assessed',missing_vouchers:{state:'not_assessed'}}};
  }
- return {state:fresh?'connected':'disconnected',stale:!fresh,last_success:latest?.ok?latest.at:null,
-  error:fresh?null:'agent_sql_not_verified',failures:fresh?0:1,events:[],data};
+ return {...health,events:[],data};
 }
 async function login(request,env,db,admin){
  if(!configured(env))throw new Failure(503,'admin_not_configured');
@@ -330,21 +349,30 @@ async function handle(request,env){
     throw new Failure(404,'not_found');
    }
    if(path==='/api/control/jobs'){
-    if(!await authorized(request,env,true))throw new Failure(403,'admin_required');
+    const adminRole=await authorized(request,env,true);
+    if(!adminRole)throw new Failure(403,'admin_required');
     if(request.method!=='POST')throw new Failure(405,'method_not_allowed');
     sameOrigin(request);if(request.headers.get('X-TrustSoft-Action')!=='1')throw new Failure(403,'cross_site_request');
     const data=await body(request);if(Object.keys(data).join(',')!=='action')throw new Failure(400,'invalid_request');
+    if(!ACTIONS.includes(data.action)||!permits(adminRole,'control',data.action))throw new Failure(409,'action_not_allowed');
     return json(202,await enqueue(db,data.action));
    }
-   if(!await authorized(request,env))throw new Failure(401,'unauthorized');
+   const role=await authorized(request,env);
+   if(!role)throw new Failure(401,'unauthorized');
    if(request.method!=='GET')throw new Failure(405,'read_only_api');
    if(path==='/api/control/state'){
-    if(!await authorized(request,env,true))throw new Failure(403,'admin_required');
+    const adminRole=await authorized(request,env,true);
+    if(!adminRole)throw new Failure(403,'admin_required');
+    if(!permits(adminRole,'control','view'))throw new Failure(403,'admin_required');
     return json(200,await controlState(db));
    }
-   if(path==='/api/snapshot')return json(200,await snapshot(db));
+   if(path==='/api/snapshot'){
+    if(!permits(role,'snapshot','view'))throw new Failure(403,'access_denied');
+    return json(200,await snapshot(db));
+   }
    if(path==='/api/health'){
-    const state=await snapshot(db);delete state.data;return json(state.stale?503:200,state);
+    if(!permits(role,'health','view'))throw new Failure(403,'access_denied');
+    const state=await snapshot(db,true);return json(state.stale?503:200,state);
    }
    throw new Failure(404,'not_found');
   }catch(e){
